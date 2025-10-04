@@ -1,0 +1,168 @@
+🧩 Full Prompt for Hybrid AI Voice Assistant (Twilio + Whisper + GPT + TTS)
+
+Goal:
+Build a hospital voice assistant for Saraswati Hospital using Twilio for calls, local Whisper (STT) on RTX 3050 GPU, OpenAI GPT (text-only API), and Coqui TTS (local speech).
+The pipeline must replace OpenAI’s Realtime API with cheaper, modular components, while keeping the hospital appointment/DB logic already in place.
+
+🔹 Pipeline Overview
+
+Twilio → Node.js Server
+
+Twilio Media Streams delivers live audio (/media-stream).
+
+Audio comes in base64 PCM chunks.
+
+Speech-to-Text (STT)
+
+Node buffers Twilio audio.
+
+Audio → Whisper (running locally on RTX 3050).
+
+Whisper returns incremental transcription (short chunks, not just final transcript).
+
+Conversation (LLM)
+
+Whisper transcript → sent to OpenAI GPT Chat Completions API (gpt-4o-mini for low cost).
+
+GPT responds with text, following the structured hospital instructions (appointments, doctors, staff queries).
+
+Text-to-Speech (TTS)
+
+GPT’s reply text → Coqui TTS (or ElevenLabs API if needed).
+
+TTS generates WAV/PCM audio.
+
+Audio split into base64 chunks and streamed back to Twilio.
+
+Database + Actions
+
+Appointment booking, rescheduling, cancel, doctor/staff queries → handled by PostgreSQL functions (already in your index.js).
+
+Escalations route calls to staff via Twilio <Dial>.
+
+SMS confirmations via Twilio messaging API.
+
+🔹 Code Changes (Step-by-Step)
+1. Remove OpenAI Realtime WS
+
+Delete:
+
+const openAiWs = new WebSocket('wss://api.openai.com/v1/realtime?...')
+
+
+And all openAiWs.on("message", ...) handlers.
+
+2. Add Whisper (STT)
+
+Use a child process from Node.js to call whisper.cpp or Python Whisper:
+
+import { spawn } from "child_process";
+
+function transcribeAudio(filePath) {
+  return new Promise((resolve, reject) => {
+    const whisper = spawn("whisper", [filePath, "--model", "small", "--language", "en", "--output_format", "txt"]);
+
+    let transcript = "";
+    whisper.stdout.on("data", (data) => transcript += data.toString());
+    whisper.stderr.on("data", (data) => console.error("Whisper error:", data.toString()));
+
+    whisper.on("close", () => resolve(transcript.trim()));
+  });
+}
+
+
+When Twilio sends media chunks:
+
+Save audio to call_audio.wav (append as stream).
+
+Call transcribeAudio("call_audio.wav").
+
+Feed transcript into GPT.
+
+3. Use GPT Chat Completions API (text only)
+
+Replace realtime handling with:
+
+import OpenAI from "openai";
+const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+async function getGPTReply(userText) {
+  const res = await client.chat.completions.create({
+    model: "gpt-4o-mini", // cheap + fast
+    messages: [
+      { role: "system", content: SYSTEM_MESSAGE },
+      { role: "user", content: userText }
+    ]
+  });
+  return res.choices[0].message.content;
+}
+
+4. Add Coqui TTS
+
+Install Coqui:
+
+pip install TTS
+
+
+Simple function (Python script called from Node):
+
+# tts_service.py
+from TTS.api import TTS
+import sys
+
+text = sys.argv[1]
+tts = TTS(model_name="tts_models/en/ljspeech/tacotron2-DDC", progress_bar=False, gpu=True)
+tts.tts_to_file(text=text, file_path="response.wav")
+
+
+Node.js wrapper:
+
+function synthesizeSpeech(text) {
+  return new Promise((resolve, reject) => {
+    const tts = spawn("python3", ["tts_service.py", text]);
+    tts.on("close", () => resolve("response.wav"));
+    tts.stderr.on("data", (d) => console.error("TTS error:", d.toString()));
+  });
+}
+
+5. Stream Audio Back to Twilio
+
+After generating response.wav:
+
+import fs from "fs";
+
+function streamAudioToTwilio(connection, streamSid, filePath) {
+  const audioData = fs.readFileSync(filePath).toString("base64");
+
+  connection.send(JSON.stringify({
+    event: "media",
+    streamSid,
+    media: { payload: audioData }
+  }));
+}
+
+🔹 End-to-End Flow in Code
+connection.on("message", async (message) => {
+  const data = JSON.parse(message);
+
+  if (data.event === "media") {
+    fs.appendFileSync("call_audio.wav", Buffer.from(data.media.payload, "base64"));
+  }
+
+  if (data.event === "stop") {
+    const transcript = await transcribeAudio("call_audio.wav");
+    const reply = await getGPTReply(transcript);
+    await synthesizeSpeech(reply);
+    streamAudioToTwilio(connection, session.streamSid, "response.wav");
+  }
+});
+
+🔹 Benefits
+
+Cheap: OpenAI only used for GPT text.
+
+GPU-accelerated: Whisper + Coqui run locally on your RTX 3050.
+
+Flexible: You keep DB + hospital logic intact.
+
+Single Session: All within the same Twilio call flow.
